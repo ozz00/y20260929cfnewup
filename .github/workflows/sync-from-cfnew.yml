@@ -5,51 +5,71 @@ on:
   schedule:
     - cron: '0 */6 * * *'  # 每6小时自动检查一次
 
+permissions:
+  contents: write
+
 jobs:
   sync-release:
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: 检出仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      
+
       - name: 获取 cfnew 最新发布
         id: get_latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 获取最新 release 信息
-          echo "正在获取最新发布信息..."
-          LATEST_RELEASE=$(curl -s https://api.github.com/repos/byJoey/cfnew/releases/latest)
-          
-          # 使用 sed 提取版本号（兼容性更好）
-          VERSION=$(echo "$LATEST_RELEASE" | sed -n 's/.*"tag_name": "\([^"]*\)".*/\1/p')
-          
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "最新版本: $VERSION"
-          
-          # 获取所有 assets 文件
-          ASSETS_URL=$(echo "$LATEST_RELEASE" | sed -n 's/.*"assets_url": "\([^"]*\)".*/\1/p')
-          echo "正在获取文件列表..."
-          ASSETS=$(curl -s "$ASSETS_URL")
-          
-          # 查找 Pages.zip 文件
-          # 使用更可靠的方法查找包含 Pages.zip 的下载 URL
-          DOWNLOAD_URL=$(echo "$ASSETS" | grep -i "Pages\.zip" | grep -o '"browser_download_url": "[^"]*"' | sed 's/"browser_download_url": "\([^"]*\)"/\1/' | head -1)
-          FILE_NAME="Pages.zip"
-          
-          if [ -z "$DOWNLOAD_URL" ]; then
-            echo "错误：未找到 Pages.zip 文件"
-            echo "可用的文件列表："
-            echo "$ASSETS" | grep -o '"name": "[^"]*"' | sed 's/"name": "\([^"]*\)"/  - \1/'
+          set -uo pipefail
+
+          # 带 token 调用 API：匿名请求只有 60 次/小时，Actions 共享 IP 很容易被打满，
+          # 返回体变成 {"message":"API rate limit exceeded..."}，导致后面解析到空值。
+          API="https://api.github.com/repos/byJoey/cfnew/releases/latest"
+          LATEST_RELEASE=""
+          for i in 1 2 3 4 5; do
+            echo "正在获取最新发布信息...（第 $i 次尝试）"
+            if LATEST_RELEASE=$(curl -sS -f --max-time 30 \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  -H "X-GitHub-Api-Version: 2022-11-28" \
+                  "$API"); then
+              break
+            fi
+            LATEST_RELEASE=""
+            sleep $((i * 5))
+          done
+
+          if [ -z "$LATEST_RELEASE" ]; then
+            echo "::error::调用 GitHub API 失败（重试 5 次仍无响应）"
             exit 1
           fi
-          
-          echo "download_url=$DOWNLOAD_URL" >> $GITHUB_OUTPUT
-          echo "file_name=$FILE_NAME" >> $GITHUB_OUTPUT
+
+          VERSION=$(echo "$LATEST_RELEASE" | jq -r '.tag_name // empty')
+          if [ -z "$VERSION" ]; then
+            echo "::error::未能解析出 tag_name，API 原始返回："
+            echo "$LATEST_RELEASE" | head -c 2000
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "最新版本: $VERSION"
+
+          # 直接从同一个返回体里取 Pages.zip 的下载地址，少一次 API 调用
+          DOWNLOAD_URL=$(echo "$LATEST_RELEASE" \
+            | jq -r '[.assets[]? | select(.name == "Pages.zip")][0].browser_download_url // empty')
+
+          if [ -z "$DOWNLOAD_URL" ]; then
+            echo "::error::未找到 Pages.zip 文件，可用的文件列表："
+            echo "$LATEST_RELEASE" | jq -r '.assets[]?.name' || echo "$LATEST_RELEASE" | head -c 2000
+            exit 1
+          fi
+
+          echo "download_url=$DOWNLOAD_URL" >> "$GITHUB_OUTPUT"
+          echo "file_name=Pages.zip" >> "$GITHUB_OUTPUT"
           echo "下载 URL: $DOWNLOAD_URL"
-          echo "文件名: $FILE_NAME"
-      
+
       - name: 检查当前版本
         id: check_version
         run: |
@@ -59,18 +79,18 @@ jobs:
             touch VERSION.txt
             CURRENT_VERSION=""
           else
-            CURRENT_VERSION=$(cat VERSION.txt | tr -d '\n\r ')
+            CURRENT_VERSION=$(tr -d '\n\r ' < VERSION.txt)
             if [ -z "$CURRENT_VERSION" ]; then
               echo "版本记录文件为空，将进行首次更新"
             else
               echo "当前记录的版本: $CURRENT_VERSION"
             fi
           fi
-          
+
           NEW_VERSION="${{ steps.get_latest.outputs.version }}"
-          echo "latest_version=$NEW_VERSION" >> $GITHUB_OUTPUT
-          echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
-          
+          echo "latest_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          echo "current_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
+
           # 如果版本文件不存在或为空，或者版本不同，则需要更新
           if [ -z "$CURRENT_VERSION" ] || [ "$CURRENT_VERSION" != "$NEW_VERSION" ]; then
             if [ -z "$CURRENT_VERSION" ]; then
@@ -78,97 +98,85 @@ jobs:
             else
               echo "发现新版本 $CURRENT_VERSION -> $NEW_VERSION，需要更新"
             fi
-            echo "need_update=true" >> $GITHUB_OUTPUT
+            echo "need_update=true" >> "$GITHUB_OUTPUT"
           else
             echo "版本相同，无需更新"
-            echo "need_update=false" >> $GITHUB_OUTPUT
+            echo "need_update=false" >> "$GITHUB_OUTPUT"
           fi
-      
+
       - name: 下载并更新文件
         if: steps.check_version.outputs.need_update == 'true'
+        env:
+          DOWNLOAD_URL: ${{ steps.get_latest.outputs.download_url }}
+          FILE_NAME: ${{ steps.get_latest.outputs.file_name }}
+          VERSION: ${{ steps.get_latest.outputs.version }}
         run: |
-          DOWNLOAD_URL="${{ steps.get_latest.outputs.download_url }}"
-          FILE_NAME="${{ steps.get_latest.outputs.file_name }}"
-          VERSION="${{ steps.get_latest.outputs.version }}"
-          
-          if [ -z "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_URL" = "null" ]; then
-            echo "错误：未找到可下载的文件"
+          set -euo pipefail
+
+          if [ -z "$DOWNLOAD_URL" ]; then
+            echo "::error::未找到可下载的文件"
             exit 1
           fi
-          
-          if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
-            echo "错误：未获取到版本号"
+
+          if [ -z "$VERSION" ]; then
+            echo "::error::未获取到版本号"
             exit 1
           fi
-          
+
           echo "正在下载文件: $FILE_NAME"
-          curl -L -o "$FILE_NAME" "$DOWNLOAD_URL"
-          
-          if [ ! -f "$FILE_NAME" ]; then
-            echo "错误：下载失败"
+          curl -fL --retry 3 --retry-all-errors -o "$FILE_NAME" "$DOWNLOAD_URL"
+
+          if [ ! -s "$FILE_NAME" ]; then
+            echo "::error::下载失败：文件为空"
             exit 1
           fi
-          
-          echo "下载成功: $FILE_NAME"
-          
-          # 解压缩 Pages.zip
+          echo "下载成功: $FILE_NAME ($(du -h "$FILE_NAME" | cut -f1))"
+
           echo "正在解压缩 $FILE_NAME..."
           unzip -o "$FILE_NAME" -d .
-          
-          if [ $? -ne 0 ]; then
-            echo "错误：解压缩失败"
-            exit 1
-          fi
-          
+
           echo "解压缩成功"
-          
-          # 删除 zip 文件（可选，如果不需要保留）
+
           rm -f "$FILE_NAME"
           echo "已删除压缩文件: $FILE_NAME"
-          
-          # 确保创建或更新版本记录文件
-          if [ ! -f "VERSION.txt" ]; then
-            echo "创建版本记录文件"
-            touch VERSION.txt
-          fi
-          
-          # 写入版本号
+
           echo "$VERSION" > VERSION.txt
-          echo "版本记录已创建/更新: $VERSION"
-          
-          # 验证文件是否成功写入
-          if [ -f "VERSION.txt" ] && [ -s "VERSION.txt" ]; then
-            echo "✓ 版本记录文件创建成功"
+          if [ -s VERSION.txt ]; then
+            echo "✓ 版本记录已更新: $(cat VERSION.txt)"
           else
-            echo "✗ 警告：版本记录文件可能未正确创建"
+            echo "::error::版本记录文件写入失败"
+            exit 1
           fi
-      
+
       - name: 提交并推送更改
         if: steps.check_version.outputs.need_update == 'true'
         run: |
+          set -euo pipefail
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          
+
           git add -A
-          
+
           if git diff --staged --quiet; then
             echo "没有变更需要提交"
           else
-            git commit -m "自动同步: 更新到 cfnew ${{ steps.get_latest.outputs.version }}"
+            git commit -m "自动同步: 更新到 cfnew ${VERSION}"
             git push
             echo "已提交并推送更新"
           fi
-      
-      - name: 输出摘要
-        run: |
-          echo "## 同步结果" >> $GITHUB_STEP_SUMMARY
-          echo "- 最新版本: ${{ steps.get_latest.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-          echo "- 当前版本: ${{ steps.check_version.outputs.current_version }}" >> $GITHUB_STEP_SUMMARY
-          
-          if [ "${{ steps.check_version.outputs.need_update }}" = "true" ]; then
-            echo "- 状态: ✅ 已更新到新版本" >> $GITHUB_STEP_SUMMARY
-            echo "- 下载文件: ${{ steps.get_latest.outputs.file_name }}" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "- 状态: ⏭️ 版本相同，无需更新" >> $GITHUB_STEP_SUMMARY
-          fi
+        env:
+          VERSION: ${{ steps.get_latest.outputs.version }}
 
+      - name: 输出摘要
+        if: always()
+        run: |
+          {
+            echo "## 同步结果"
+            echo "- 最新版本: ${{ steps.get_latest.outputs.version }}"
+            echo "- 当前版本: ${{ steps.check_version.outputs.current_version }}"
+            if [ "${{ steps.check_version.outputs.need_update }}" = "true" ]; then
+              echo "- 状态: ✅ 已更新到新版本"
+            else
+              echo "- 状态: ⏭️ 版本相同，无需更新"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
